@@ -1,23 +1,67 @@
 """
-Memory-Enabled Clinical Trial Matcher with Conversational State
-Maintains context across multiple interactions
-Usage: python src/11_memory_enabled_matcher.py
+Fixed Memory-Enabled Clinical Trial Matcher with Performance Tracking
+Purpose: Maintains conversation context while providing actionable trial information
+Usage: python src/7_memory_enabled_matcher.py
 """
 
 import os
 import re
 import json
+import time
 import pandas as pd
 import chromadb
+import requests
+from bs4 import BeautifulSoup
 from sentence_transformers import SentenceTransformer
 from typing import Dict, List, Any, Optional, TypedDict
 from langgraph.graph import StateGraph, END
 from dotenv import load_dotenv
+from datetime import datetime
 import warnings
 warnings.filterwarnings('ignore')
 
 # Load environment variables
 load_dotenv()
+
+# Simple performance tracker class (inline to avoid import issues)
+class SimplePerformanceTracker:
+    def __init__(self):
+        self.metrics = {
+            "searches": [],
+            "conversations": []
+        }
+    
+    def track_search(self, query: str, results_count: int, response_time: float):
+        self.metrics["searches"].append({
+            "query": query,
+            "results_count": results_count,
+            "response_time": response_time,
+            "timestamp": time.time()
+        })
+    
+    def track_conversation(self, session_id: str, interaction_count: int, profile_complete: bool):
+        self.metrics["conversations"].append({
+            "session_id": session_id,
+            "interaction_count": interaction_count,
+            "profile_complete": profile_complete,
+            "timestamp": time.time()
+        })
+    
+    def get_summary(self):
+        if not self.metrics["searches"]:
+            return "No metrics collected yet"
+        
+        avg_response_time = sum(s["response_time"] for s in self.metrics["searches"]) / len(self.metrics["searches"])
+        total_searches = len(self.metrics["searches"])
+        total_conversations = len(set(c["session_id"] for c in self.metrics["conversations"]))
+        
+        return f"""
+PERFORMANCE METRICS:
+- Total searches: {total_searches}
+- Average response time: {avg_response_time:.2f}s
+- Active conversations: {total_conversations}
+- Profile completion rate: {sum(1 for c in self.metrics["conversations"] if c["profile_complete"]) / len(self.metrics["conversations"]) * 100:.1f}%
+        """
 
 # LLM setup
 try:
@@ -46,28 +90,25 @@ class ConversationState(TypedDict):
     current_entities: Dict[str, Any]
     
     # Results and context
-    database_stats: Dict[str, Any]
     matching_trials: List[Dict[str, Any]]
-    recommendations: List[str]
-    
-    # Memory management
-    needs_profile_update: bool
-    profile_conflicts: List[str]
+    verified_statuses: Dict[str, Any]
     
     # Response
     response_type: str
     final_response: str
-    
     current_node: str
 
 class MemoryEnabledMatcher:
     def __init__(self, db_path: str = "data/chroma_db", processed_data_path: str = "data/processed_trials.csv"):
-        """Initialize memory-enabled matcher"""
+        """Initialize memory-enabled matcher with performance tracking"""
         self.db_path = db_path
         self.processed_data_path = processed_data_path
         
+        # Initialize performance tracker
+        self.metrics = SimplePerformanceTracker()
+        
         # Conversation memory storage
-        self.active_sessions = {}  # In production, this would be a database
+        self.active_sessions = {}
         
         # Load data
         print("Loading clinical trial data...")
@@ -87,7 +128,7 @@ class MemoryEnabledMatcher:
         # Initialize LLM
         self.llm_client = self.setup_llm()
         
-        # Create memory-enabled workflow
+        # Create workflow
         self.workflow = self.create_memory_workflow()
 
     def setup_llm(self):
@@ -101,34 +142,22 @@ class MemoryEnabledMatcher:
         return None
 
     def create_memory_workflow(self) -> StateGraph:
-        """Create workflow with memory management nodes"""
+        """Create simplified workflow with memory management"""
         workflow = StateGraph(ConversationState)
         
-        # Memory management nodes
+        # Core memory nodes
         workflow.add_node("load_conversation_memory", self.load_conversation_memory)
         workflow.add_node("analyze_current_input", self.analyze_current_input)
         workflow.add_node("update_patient_profile", self.update_patient_profile)
-        workflow.add_node("assess_completeness", self.assess_completeness)
-        workflow.add_node("generate_contextual_response", self.generate_contextual_response)
+        workflow.add_node("generate_useful_response", self.generate_useful_response)
         workflow.add_node("save_conversation_state", self.save_conversation_state)
         
-        # Conditional routing
-        workflow.add_conditional_edges(
-            "assess_completeness",
-            self.route_based_on_completeness,
-            {
-                "complete_profile": "generate_contextual_response",
-                "need_more_info": "generate_contextual_response",
-                "conflicting_info": "generate_contextual_response"
-            }
-        )
-        
-        # Linear flow with decision points
+        # Linear flow
         workflow.set_entry_point("load_conversation_memory")
         workflow.add_edge("load_conversation_memory", "analyze_current_input")
         workflow.add_edge("analyze_current_input", "update_patient_profile")
-        workflow.add_edge("update_patient_profile", "assess_completeness")
-        workflow.add_edge("generate_contextual_response", "save_conversation_state")
+        workflow.add_edge("update_patient_profile", "generate_useful_response")
+        workflow.add_edge("generate_useful_response", "save_conversation_state")
         workflow.add_edge("save_conversation_state", END)
         
         return workflow.compile()
@@ -140,11 +169,9 @@ class MemoryEnabledMatcher:
         session_id = state.get("session_id", "default")
         
         if session_id in self.active_sessions:
-            # Load existing conversation
             stored_state = self.active_sessions[session_id]
             print(f"   Continuing conversation (interaction #{stored_state['interaction_count'] + 1})")
             
-            # Merge stored state with current input
             state.update({
                 "session_id": session_id,
                 "interaction_count": stored_state["interaction_count"] + 1,
@@ -155,8 +182,7 @@ class MemoryEnabledMatcher:
                 "current_node": "load_conversation_memory"
             })
         else:
-            # Create new conversation
-            print(f"   Starting new conversation")
+            print("   Starting new conversation")
             state.update({
                 "session_id": session_id,
                 "interaction_count": 1,
@@ -184,35 +210,19 @@ class MemoryEnabledMatcher:
 
     def analyze_current_input(self, state: ConversationState) -> ConversationState:
         """Analyze current input with conversation context"""
-        print("Analyzing current input with conversation context...")
+        print("Analyzing current input...")
         
         user_input = state["user_input"]
-        conversation_history = state["conversation_history"]
+        current_entities = self.extract_entities_rule_based(user_input)
         
-        # Build context for LLM including conversation history
-        conversation_context = ""
-        if conversation_history:
-            conversation_context = "Previous conversation:\n"
-            for entry in conversation_history[-3:]:  # Last 3 interactions
-                conversation_context += f"User: {entry['user']}\nBot: {entry['bot']}\n"
-            conversation_context += f"\nCurrent input: {user_input}"
+        # Simple intent classification
+        user_lower = user_input.lower()
+        if any(word in user_lower for word in ['find', 'search', 'show', 'trials']):
+            current_intent = "search_trials"
+        elif any(word in user_lower for word in ['help', 'how', 'what', 'explain']):
+            current_intent = "need_guidance"
         else:
-            conversation_context = f"First interaction. User input: {user_input}"
-        
-        # Call LLM for intent and entity analysis
-        if self.llm_client:
-            llm_analysis = self.call_llm_with_context(conversation_context, state["patient_profile"])
-        else:
-            llm_analysis = self.rule_based_analysis(user_input)
-        
-        # Parse LLM response
-        try:
-            analysis = json.loads(llm_analysis)
-            current_intent = analysis.get("intent", "continue_conversation")
-            current_entities = analysis.get("entities", {})
-        except:
-            current_intent = "continue_conversation"
-            current_entities = self.extract_entities_rule_based(user_input)
+            current_intent = "add_information"
         
         state.update({
             "current_intent": current_intent,
@@ -222,90 +232,196 @@ class MemoryEnabledMatcher:
         
         return state
 
-    def call_llm_with_context(self, conversation_context: str, existing_profile: Dict) -> str:
-        """Call LLM with full conversation context"""
-        system_prompt = f"""You are analyzing a clinical trial consultation conversation.
-
-EXISTING PATIENT PROFILE: {json.dumps(existing_profile, indent=2)}
-
-Analyze the current input in context and extract:
-1. Intent: new_search, add_information, clarify_question, request_details
-2. New entities: any medical/demographic information mentioned
-3. Profile updates: what should be added/updated in patient profile
-
-Return JSON:
-{{
-    "intent": "intent_type",
-    "entities": {{"age": null, "gender": null, "cancer_type": null, "stage": null, "location": null}},
-    "profile_updates": {{"field": "new_value"}},
-    "reasoning": "explanation"
-}}"""
-        
-        try:
-            response = self.llm_client.chat.completions.create(
-                model="gpt-4o-mini",
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": conversation_context}
-                ],
-                max_tokens=400,
-                temperature=0.3
-            )
-            return response.choices[0].message.content
-        except Exception as e:
-            print(f"LLM error: {e}")
-            return '{"intent": "continue_conversation", "entities": {}, "reasoning": "LLM unavailable"}'
-
-    def rule_based_analysis(self, user_input: str) -> str:
-        """Fallback rule-based analysis"""
-        entities = self.extract_entities_rule_based(user_input)
-        intent = "add_information" if entities else "continue_conversation"
-        
-        return json.dumps({
-            "intent": intent,
-            "entities": entities,
-            "reasoning": "Rule-based analysis"
-        })
-
     def extract_entities_rule_based(self, user_input: str) -> Dict[str, Any]:
-        """Rule-based entity extraction"""
+        """Extract medical entities from user input - IMPROVED VERSION"""
         user_lower = user_input.lower()
         entities = {}
         
-        # Age
-        age_match = re.search(r'(\d+)[-\s]?year[-\s]?old|age\s*(\d+)', user_lower)
-        if age_match:
-            entities["age"] = int(age_match.group(1) or age_match.group(2))
+        # Improved age extraction
+        age_patterns = [
+            r'(?:age|ae)\s*(\d{1,3})',  # support 'age' and typo 'ae'
+            r'(\d{1,3})\s*(?:years? old|y/o|yo|yr old|yr-old|year-old|year old)',
+            r'(\d{1,3})[-\s]?year[-\s]?old',
+            r'i am (\d{1,3})',
+            r"i'm (\d{1,3})",
+            r'^(\d{1,3})$'
+        ]
+        for pat in age_patterns:
+            match = re.search(pat, user_lower)
+            if match:
+                for group in match.groups():
+                    if group and group.isdigit():
+                        entities["age"] = int(group)
+                        break
+                if "age" in entities:
+                    break
         
-        # Gender
+        # Gender extraction (existing - works fine)
         if any(word in user_lower for word in ['woman', 'female', 'she', 'her']):
             entities["gender"] = "female"
         elif any(word in user_lower for word in ['man', 'male', 'he', 'him']):
             entities["gender"] = "male"
         
-        # Cancer type
+        # Cancer type extraction (existing - works fine)
         cancer_keywords = {
             'breast': 'breast_cancer', 'lung': 'lung_cancer', 'liver': 'liver_cancer',
-            'blood': 'blood_cancer', 'brain': 'brain_cancer', 'skin': 'skin_cancer'
+            'blood': 'blood_cancer', 'brain': 'brain_cancer', 'skin': 'skin_cancer',
+            'pancreatic': 'pancreatic_cancer', 'leukemia': 'blood_cancer', 
+            'lymphoma': 'blood_cancer', 'melanoma': 'skin_cancer',
+            'prostate': 'prostate_cancer', 'ovarian': 'ovarian_cancer',
+            'colon': 'colorectal_cancer', 'colorectal': 'colorectal_cancer'
         }
         for keyword, cancer_type in cancer_keywords.items():
             if keyword in user_lower:
                 entities["cancer_type"] = cancer_type
                 break
         
-        # Stage
-        stage_match = re.search(r'stage\s*([1-4i]+)', user_lower)
-        if stage_match:
-            entities["cancer_stage"] = f"stage_{stage_match.group(1)}"
+        # IMPROVED: Cancer stage extraction
+        stage_patterns = [
+            r'stage\s*([1-4iv]+)',           # "stage 3", "stage III", "stage iv"
+            r'stage\s*([1-4iv]+)\s*cancer',  # "stage 3 cancer"
+            r'([1-4iv]+)\s*stage',           # "3 stage", "III stage" 
+            r'stage\s*([1-4])',              # "stage 3"
+            r'([1-4])\s*stage'               # "3 stage"
+        ]
         
-        # Location
-        major_cities = ['chicago', 'new york', 'los angeles', 'houston', 'phoenix', 'philadelphia', 'san antonio', 'san diego', 'dallas', 'san jose', 'austin', 'jacksonville', 'fort worth', 'columbus', 'charlotte', 'san francisco', 'indianapolis', 'seattle', 'denver', 'washington', 'boston', 'el paso', 'detroit', 'nashville', 'memphis', 'portland', 'oklahoma city', 'las vegas', 'baltimore', 'milwaukee']
-        for city in major_cities:
-            if city in user_lower:
-                entities["location"] = city.title()
+        for pattern in stage_patterns:
+            stage_match = re.search(pattern, user_lower)
+            if stage_match:
+                stage_raw = stage_match.group(1).upper()
+                # Convert roman numerals to numbers
+                roman_to_num = {'I': '1', 'II': '2', 'III': '3', 'IV': '4'}
+                if stage_raw in roman_to_num:
+                    stage_num = roman_to_num[stage_raw]
+                else:
+                    stage_num = stage_raw
+                entities["cancer_stage"] = f"stage_{stage_num}"
                 break
         
+        # IMPROVED: Location extraction with US states and major cities
+        # US States (all 50 states)
+        us_states = {
+            'alabama': 'Alabama', 'alaska': 'Alaska', 'arizona': 'Arizona', 'arkansas': 'Arkansas',
+            'california': 'California', 'colorado': 'Colorado', 'connecticut': 'Connecticut', 
+            'delaware': 'Delaware', 'florida': 'Florida', 'georgia': 'Georgia', 'hawaii': 'Hawaii',
+            'idaho': 'Idaho', 'illinois': 'Illinois', 'indiana': 'Indiana', 'iowa': 'Iowa',
+            'kansas': 'Kansas', 'kentucky': 'Kentucky', 'louisiana': 'Louisiana', 'maine': 'Maine',
+            'maryland': 'Maryland', 'massachusetts': 'Massachusetts', 'michigan': 'Michigan',
+            'minnesota': 'Minnesota', 'mississippi': 'Mississippi', 'missouri': 'Missouri',
+            'montana': 'Montana', 'nebraska': 'Nebraska', 'nevada': 'Nevada', 'new hampshire': 'New Hampshire',
+            'new jersey': 'New Jersey', 'new mexico': 'New Mexico', 'new york': 'New York',
+            'north carolina': 'North Carolina', 'north dakota': 'North Dakota', 'ohio': 'Ohio',
+            'oklahoma': 'Oklahoma', 'oregon': 'Oregon', 'pennsylvania': 'Pennsylvania',
+            'rhode island': 'Rhode Island', 'south carolina': 'South Carolina', 'south dakota': 'South Dakota',
+            'tennessee': 'Tennessee', 'texas': 'Texas', 'utah': 'Utah', 'vermont': 'Vermont',
+            'virginia': 'Virginia', 'washington': 'Washington', 'west virginia': 'West Virginia',
+            'wisconsin': 'Wisconsin', 'wyoming': 'Wyoming'
+        }
+        
+        # Major US cities
+        major_cities = {
+            'new york city': 'New York', 'new york': 'New York', 'los angeles': 'Los Angeles',
+            'chicago': 'Chicago', 'houston': 'Houston', 'phoenix': 'Phoenix', 'philadelphia': 'Philadelphia',
+            'san antonio': 'San Antonio', 'san diego': 'San Diego', 'dallas': 'Dallas', 'san jose': 'San Jose',
+            'austin': 'Austin', 'jacksonville': 'Jacksonville', 'fort worth': 'Fort Worth',
+            'columbus': 'Columbus', 'charlotte': 'Charlotte', 'san francisco': 'San Francisco',
+            'indianapolis': 'Indianapolis', 'seattle': 'Seattle', 'denver': 'Denver',
+            'washington': 'Washington DC', 'boston': 'Boston', 'el paso': 'El Paso', 'detroit': 'Detroit',
+            'nashville': 'Nashville', 'portland': 'Portland', 'memphis': 'Memphis', 'oklahoma city': 'Oklahoma City',
+            'las vegas': 'Las Vegas', 'louisville': 'Louisville', 'baltimore': 'Baltimore',
+            'milwaukee': 'Milwaukee', 'albuquerque': 'Albuquerque', 'tucson': 'Tucson',
+            'fresno': 'Fresno', 'sacramento': 'Sacramento', 'kansas city': 'Kansas City',
+            'atlanta': 'Atlanta', 'miami': 'Miami', 'tampa': 'Tampa', 'pittsburgh': 'Pittsburgh'
+        }
+        
+        # Check for states first (more specific for geographic filtering)
+        for state_key, state_name in us_states.items():
+            if state_key in user_lower:
+                entities["location"] = state_name
+                break
+        
+        # If no state found, check for cities
+        if "location" not in entities:
+            for city_key, city_name in major_cities.items():
+                if city_key in user_lower:
+                    entities["location"] = city_name
+                    break
+        
+        # IMPROVED: Treatment history extraction
+        treatment_keywords = {
+            'chemotherapy': ['chemotherapy', 'chemo', 'chemical treatment'],
+            'radiation': ['radiation', 'radiotherapy', 'radiation therapy', 'radiology treatment'],
+            'surgery': ['surgery', 'surgical', 'operation', 'resection', 'mastectomy', 'lumpectomy'],
+            'immunotherapy': ['immunotherapy', 'immune therapy', 'checkpoint inhibitor'],
+            'hormone_therapy': ['hormone therapy', 'hormonal treatment', 'tamoxifen', 'aromatase inhibitor'],
+            'targeted_therapy': ['targeted therapy', 'molecular therapy', 'precision medicine']
+        }
+        
+        treatment_history = []
+        for treatment_type, keywords in treatment_keywords.items():
+            if any(keyword in user_lower for keyword in keywords):
+                # Check if it's past treatment
+                past_indicators = ['previous', 'prior', 'already had', 'completed', 'finished', 'tried', 'failed']
+                if any(indicator in user_lower for indicator in past_indicators):
+                    treatment_history.append(treatment_type)
+        
+        if treatment_history:
+            entities["treatment_history"] = treatment_history
+        
         return entities
+
+    # ALSO ADD: Improved geographic filtering function
+    def filter_trials_by_geography(self, trials: List[Dict], patient_location: str) -> List[Dict]:
+        """Filter and prioritize trials by geographic relevance"""
+        if not patient_location or not trials:
+            return trials
+        
+        # US state abbreviations for matching
+        state_abbreviations = {
+            'Alabama': 'AL', 'Alaska': 'AK', 'Arizona': 'AZ', 'Arkansas': 'AR',
+            'California': 'CA', 'Colorado': 'CO', 'Connecticut': 'CT', 'Delaware': 'DE',
+            'Florida': 'FL', 'Georgia': 'GA', 'Hawaii': 'HI', 'Idaho': 'ID',
+            'Illinois': 'IL', 'Indiana': 'IN', 'Iowa': 'IA', 'Kansas': 'KS',
+            'Kentucky': 'KY', 'Louisiana': 'LA', 'Maine': 'ME', 'Maryland': 'MD',
+            'Massachusetts': 'MA', 'Michigan': 'MI', 'Minnesota': 'MN', 'Mississippi': 'MS',
+            'Missouri': 'MO', 'Montana': 'MT', 'Nebraska': 'NE', 'Nevada': 'NV',
+            'New Hampshire': 'NH', 'New Jersey': 'NJ', 'New Mexico': 'NM', 'New York': 'NY',
+            'North Carolina': 'NC', 'North Dakota': 'ND', 'Ohio': 'OH', 'Oklahoma': 'OK',
+            'Oregon': 'OR', 'Pennsylvania': 'PA', 'Rhode Island': 'RI', 'South Carolina': 'SC',
+            'South Dakota': 'SD', 'Tennessee': 'TN', 'Texas': 'TX', 'Utah': 'UT',
+            'Vermont': 'VT', 'Virginia': 'VA', 'Washington': 'WA', 'West Virginia': 'WV',
+            'Wisconsin': 'WI', 'Wyoming': 'WY'
+        }
+        
+        # Prioritize trials
+        us_trials = []
+        same_state_trials = []
+        nearby_state_trials = []
+        international_trials = []
+        
+        patient_location_lower = patient_location.lower()
+        
+        for trial in trials:
+            trial_location = trial.get('location', '').lower()
+            
+            # Check if it's in the same state
+            if patient_location_lower in trial_location:
+                same_state_trials.append(trial)
+            # Check if it's in the US
+            elif any(state.lower() in trial_location for state in state_abbreviations.keys()):
+                us_trials.append(trial)
+            # Check by state abbreviations
+            elif patient_location in state_abbreviations:
+                state_abbrev = state_abbreviations[patient_location]
+                if state_abbrev.lower() in trial_location:
+                    same_state_trials.append(trial)
+                else:
+                    us_trials.append(trial)
+            else:
+                international_trials.append(trial)
+        
+        # Return prioritized list: same state first, then US, then international
+        return same_state_trials + us_trials + international_trials
 
     def update_patient_profile(self, state: ConversationState) -> ConversationState:
         """Update patient profile with new information"""
@@ -313,16 +429,10 @@ Return JSON:
         
         current_entities = state["current_entities"]
         patient_profile = state["patient_profile"].copy()
-        profile_conflicts = []
         
         # Update profile with new entities
         for key, value in current_entities.items():
             if value is not None:
-                if patient_profile.get(key) and patient_profile[key] != value:
-                    # Conflict detected
-                    profile_conflicts.append(f"Conflicting {key}: was {patient_profile[key]}, now {value}")
-                    print(f"   Conflict detected: {key} was {patient_profile[key]}, now {value}")
-                
                 patient_profile[key] = value
                 print(f"   Updated {key}: {value}")
         
@@ -334,311 +444,228 @@ Return JSON:
             "has_stage": bool(patient_profile.get("cancer_stage"))
         }
         
-        # Determine missing critical info
+        # Determine missing info
         missing_critical_info = []
         if not information_completeness["has_cancer_type"]:
             missing_critical_info.append("cancer_type")
-        if not information_completeness["has_demographics"]:
-            if not patient_profile.get("age"):
-                missing_critical_info.append("age")
-            if not patient_profile.get("gender"):
-                missing_critical_info.append("gender")
-        if not information_completeness["has_location"]:
+        if not patient_profile.get("age"):
+            missing_critical_info.append("age")
+        if not patient_profile.get("location"):
             missing_critical_info.append("location")
         
         state.update({
             "patient_profile": patient_profile,
             "information_completeness": information_completeness,
             "missing_critical_info": missing_critical_info,
-            "profile_conflicts": profile_conflicts,
-            "needs_profile_update": bool(current_entities),
             "current_node": "update_patient_profile"
         })
         
         return state
 
-    def assess_completeness(self, state: ConversationState) -> ConversationState:
-        """Assess profile completeness and determine response type"""
-        print("Assessing profile completeness...")
+    def generate_useful_response(self, state: ConversationState) -> ConversationState:
+        """Generate response with real guidance"""
+        print("Generating useful response...")
         
-        missing_info = state["missing_critical_info"]
-        profile_conflicts = state["profile_conflicts"]
-        
-        if profile_conflicts:
-            response_type = "conflicting_info"
-        elif len(missing_info) == 0:
-            response_type = "complete_profile"
-        else:
-            response_type = "need_more_info"
-        
-        print(f"   Profile assessment: {response_type}")
-        print(f"   Missing info: {missing_info}")
-        
-        state.update({
-            "response_type": response_type,
-            "current_node": "assess_completeness"
-        })
-        
-        return state
-
-    def route_based_on_completeness(self, state: ConversationState) -> str:
-        """Route based on profile completeness"""
-        return state["response_type"]
-
-    def generate_contextual_response(self, state: ConversationState) -> ConversationState:
-        """Generate response based on conversation context and profile completeness"""
-        print("Generating contextual response...")
-        
-        response_type = state["response_type"]
         patient_profile = state["patient_profile"]
         missing_info = state["missing_critical_info"]
         
-        # Generate statistics if we have enough info
-        if patient_profile.get("cancer_type"):
-            database_stats, matching_trials = self.generate_targeted_statistics(patient_profile)
+        if len(missing_info) > 1:
+            # Need more information
+            final_response = self.generate_information_request_response(patient_profile, missing_info)
         else:
-            database_stats, matching_trials = self.generate_general_statistics()
-        
-        # Generate appropriate response
-        if response_type == "complete_profile":
-            final_response = self.generate_complete_profile_response(patient_profile, database_stats, matching_trials)
-        elif response_type == "need_more_info":
-            final_response = self.generate_information_request_response(patient_profile, missing_info, database_stats)
-        else:  # conflicting_info
-            final_response = self.generate_conflict_resolution_response(state["profile_conflicts"], patient_profile)
+            # Search for trials and provide real guidance
+            matching_trials = self.search_trials_with_real_data(patient_profile)
+            verified_statuses = self.verify_trial_statuses(matching_trials[:3])
+            final_response = self.generate_actionable_response(patient_profile, matching_trials, verified_statuses)
+            
+            state.update({
+                "matching_trials": matching_trials,
+                "verified_statuses": verified_statuses
+            })
         
         state.update({
-            "database_stats": database_stats,
-            "matching_trials": matching_trials,
             "final_response": final_response,
-            "current_node": "generate_contextual_response"
+            "current_node": "generate_useful_response"
         })
         
         return state
 
-    def generate_targeted_statistics(self, patient_profile: Dict) -> tuple:
-        """Generate statistics targeted to patient profile"""
-        if self.trials_df.empty:
-            return {"error": "No data"}, []
-        
-        # Filter by cancer type
-        cancer_type = patient_profile.get("cancer_type")
-        if cancer_type:
-            filtered_df = self.trials_df[self.trials_df['cancer_type'] == cancer_type]
-            recruiting_df = filtered_df[filtered_df['recruitment_status'].str.contains('Recruiting', na=False)]
-            
-            stats = {
-                "cancer_specific": {
-                    "total": len(filtered_df),
-                    "recruiting": len(recruiting_df),
-                    "phases": dict(filtered_df['phase'].value_counts()) if 'phase' in filtered_df.columns else {}
-                }
-            }
-            
-            # Get matching trials via vector search
-            matching_trials = self.search_trials_for_profile(patient_profile)
-            
-            return stats, matching_trials
-        
-        return self.generate_general_statistics()
-
-    def generate_general_statistics(self) -> tuple:
-        """Generate general database statistics"""
-        if self.trials_df.empty:
-            return {"error": "No data"}, []
-        
-        total_trials = len(self.trials_df)
-        recruiting = len(self.trials_df[self.trials_df['recruitment_status'].str.contains('Recruiting', na=False)])
-        
-        stats = {
-            "total_trials": total_trials,
-            "recruiting_trials": recruiting,
-            "cancer_types": dict(self.trials_df['cancer_type'].value_counts().head(5))
-        }
-        
-        return stats, []
-
-    def search_trials_for_profile(self, patient_profile: Dict) -> List[Dict]:
-        """Search trials based on complete patient profile"""
+    def search_trials_with_real_data(self, patient_profile: Dict) -> List[Dict]:
+        """Search trials using real data from database"""
         cancer_type = patient_profile.get("cancer_type")
         if not cancer_type:
             return []
         
         search_query = cancer_type.replace('_', ' ')
-        location = patient_profile.get("location")
         
-        results = self.collection.query(
-            query_texts=[search_query],
-            n_results=10,
-            include=['metadatas', 'documents', 'distances']
-        )
-        
-        trials = []
-        if results['ids'][0]:
-            for i, (id_, metadata, document, distance) in enumerate(zip(
-                results['ids'][0], results['metadatas'][0],
-                results['documents'][0], results['distances'][0]
-            )):
-                if 'recruiting' in metadata.get('recruitment_status', '').lower():
-                    # Location filtering if specified
-                    trial_location = metadata.get('primary_location', '').lower()
-                    location_match = True
-                    if location and location.lower() not in trial_location:
-                        location_match = False
-                    
-                    if location_match or not location:  # Include if location matches or no location specified
-                        trials.append({
-                            "nct_id": metadata.get('nct_id'),
-                            "cancer_type": metadata.get('cancer_type'),
-                            "phase": metadata.get('phase'),
-                            "location": metadata.get('primary_location'),
-                            "status": metadata.get('recruitment_status'),
-                            "relevance": round(1.0 - min(distance / 2.0, 1.0), 3)
-                        })
-        
-        return sorted(trials, key=lambda x: x['relevance'], reverse=True)
-
-    def generate_complete_profile_response(self, patient_profile: Dict, stats: Dict, trials: List) -> str:
-        """Generate deeply empathetic response as a caring companion"""
-        age = patient_profile.get("age")
-        gender = patient_profile.get("gender")
-        cancer_type = patient_profile.get("cancer_type", "").replace('_', ' ')
-        stage = patient_profile.get("cancer_stage", "")
-        location = patient_profile.get("location")
-        
-        # Try to use LLM with enhanced empathy prompting
         try:
-            import openai
-            import os
-            
-            client = openai.OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-            
-            # Enhanced empathy-focused prompt
-            system_prompt = """You are a deeply compassionate and caring companion helping someone facing cancer find clinical trials. This is one of the most difficult moments in their life.
-
-CRITICAL EMOTIONAL REQUIREMENTS:
-- Speak like a caring friend who truly understands their fear and uncertainty
-- Acknowledge their bravery in seeking options during this scary time
-- Use warm, personal language that makes them feel seen and supported
-- Show genuine care for their wellbeing, not just medical information
-- Validate their feelings - this is terrifying and overwhelming
-- Offer hope while being realistic
-- Make them feel less alone in this journey
-- Use phrases like "I'm here with you", "You're so brave", "I understand this is scary"
-
-TONE: Warm, caring, personal, like talking to a beloved family member
-AVOID: Clinical language, overly medical terms, cold statistics
-INCLUDE: Emotional support, personal acknowledgment, gentle encouragement
-
-Remember: They are scared, overwhelmed, and looking for hope. Be their emotional anchor."""
-            
-            # More personal, emotional context
-            user_prompt = f"""A brave person is facing cancer and trusting me to help them. Here's who they are:
-
-This is a {age}-year-old {gender} facing {cancer_type} {stage}, living in {location}. 
-
-They've shared their most personal medical information with me because they're scared and looking for hope. They need to feel understood, supported, and less alone.
-
-Available options for them:
-- {stats.get('cancer_specific', {}).get('total', 0)} total trials exist for their cancer type
-- {stats.get('cancer_specific', {}).get('recruiting', 0)} are actively accepting new patients
-- {len(trials)} specific trials could be perfect matches for them
-
-Please respond with deep empathy, acknowledging their courage, validating their fears, and offering genuine hope. Make them feel supported and less alone. Speak like you truly care about them as a person, not just a patient."""
-            
-            response = client.chat.completions.create(
-                model="gpt-4o-mini",
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt}
-                ],
-                max_tokens=350,
-                temperature=0.8  # Higher temperature for more personal, varied responses
+            results = self.collection.query(
+                query_texts=[search_query],
+                n_results=10,
+                include=['metadatas', 'documents', 'distances']
             )
             
-            print(f"✅ Empathetic LLM response generated")
-            return response.choices[0].message.content
+            trials = []
+            # Add this line after creating the trials list:
+            trials = self.filter_trials_by_geography(trials, patient_profile.get("location"))
+            if results['ids'][0]:
+                for i, (metadata, distance) in enumerate(zip(results['metadatas'][0], results['distances'][0])):
+                    trials.append({
+                        "nct_id": metadata.get('nct_id'),
+                        "title": metadata.get('title', 'Clinical Trial'),
+                        "cancer_type": metadata.get('cancer_type'),
+                        "phase": metadata.get('phase'),
+                        "location": metadata.get('primary_location'),
+                        "sponsor": metadata.get('sponsor'),
+                        "recruitment_status": metadata.get('recruitment_status'),
+                        "is_recruiting": metadata.get('is_recruiting'),
+                        "relevance": round(1.0 - min(distance / 2.0, 1.0), 3)
+                    })
             
+            return sorted(trials, key=lambda x: x['relevance'], reverse=True)
         except Exception as e:
-            print(f"⚠️ LLM failed, using empathetic fallback: {e}")
-            
-            # Much more empathetic fallback response
-            name_to_use = "dear friend" if not patient_profile.get("gender") else ("dear" if patient_profile.get("gender") == "female" else "friend")
-            
-            response_parts = []
-            
-            # Start with deep empathy and acknowledgment
-            response_parts.append(f"First, I want you to know how incredibly brave you are for reaching out and exploring every possible option. Facing {cancer_type} takes tremendous courage, and I'm honored you've trusted me with your information.")
-            
-            response_parts.append(f"\nI see you - a {age}-year-old {gender} in {location} who refuses to give up. That strength is remarkable.")
-            
-            # Provide hope with the data
-            if stats.get("cancer_specific"):
-                cs = stats["cancer_specific"]
-                response_parts.append(f"\nHere's some encouraging news: there are {cs['recruiting']} clinical trials actively looking for people just like you. These represent cutting-edge treatments that could change everything.")
-                
-                if trials:
-                    response_parts.append(f"\nEven better - I found {len(trials)} trials that seem specifically suited for your situation. Each one represents a door of possibility, a chance for hope.")
-            
-            # End with emotional support
-            response_parts.append(f"\nYou're not walking this path alone. Every day, researchers are working tirelessly to find better treatments. Your willingness to consider clinical trials doesn't just potentially help you - it helps every person who will face {cancer_type} in the future.")
-            
-            response_parts.append(f"\nTake this information to your healthcare team. Trust your instincts. And remember - hope is not just a feeling, it's a choice you make every day. I believe in your strength. 💙")
-            
-            return "\n".join(response_parts)
+            print(f"Search error: {e}")
+            return []
 
-    def generate_information_request_response(self, patient_profile: Dict, missing_info: List, stats: Dict) -> str:
-        """Generate empathetic response while requesting missing information"""
+    def verify_trial_statuses(self, trials: List[Dict]) -> Dict[str, Any]:
+        """Verify current status of top trials"""
+        verified_statuses = {}
+        
+        for trial in trials[:3]:
+            nct_id = trial.get('nct_id')
+            if nct_id:
+                print(f"Verifying {nct_id}...")
+                status_info = self.verify_trial_status_live(nct_id)
+                verified_statuses[nct_id] = status_info
+                time.sleep(2)
+        
+        return verified_statuses
+
+    def verify_trial_status_live(self, nct_id: str) -> dict:
+        """Verify current trial status from ClinicalTrials.gov"""
+        trial_url = f"https://clinicaltrials.gov/study/{nct_id}"
+        
+        try:
+            response = requests.get(trial_url, timeout=10, headers={
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+            })
+            
+            if response.status_code == 200:
+                soup = BeautifulSoup(response.content, 'html.parser')
+                page_text = soup.get_text().lower()
+                
+                if 'recruiting' in page_text and 'not recruiting' not in page_text:
+                    current_status = 'Currently Recruiting'
+                elif 'not yet recruiting' in page_text:
+                    current_status = 'Not Yet Recruiting'
+                elif 'active, not recruiting' in page_text:
+                    current_status = 'Active, Not Recruiting'
+                elif 'completed' in page_text:
+                    current_status = 'Completed'
+                else:
+                    current_status = 'Status Unclear'
+                
+                return {
+                    'verification_successful': True,
+                    'current_status': current_status,
+                    'verified_at': datetime.now().strftime('%Y-%m-%d %H:%M'),
+                    'direct_url': trial_url,
+                    'accessible': True
+                }
+            else:
+                return {
+                    'verification_successful': False,
+                    'error': f'Website returned {response.status_code}',
+                    'direct_url': trial_url,
+                    'accessible': False
+                }
+                
+        except Exception as e:
+            return {
+                'verification_successful': False,
+                'error': str(e),
+                'direct_url': trial_url,
+                'accessible': False
+            }
+
+    def generate_actionable_response(self, patient_profile: Dict, trials: List, verified_statuses: Dict) -> str:
+        """Generate response with real, actionable guidance"""
+        age = patient_profile.get('age')
+        cancer_type = patient_profile.get('cancer_type', '').replace('_', ' ')
+        location = patient_profile.get('location')
+        
+        if not trials:
+            return f"I searched for {cancer_type} trials but didn't find any matches in our database right now. Visit ClinicalTrials.gov directly and search for '{cancer_type}' or contact your oncologist for trial referrals."
+
         response_parts = []
+        response_parts.append(f"Hello friend,")
+        response_parts.append(f"\nI found {len(trials)} {cancer_type} trials that might be relevant for your situation.")
+        response_parts.append(f"\n**TOP TRIAL MATCHES:**")
         
-        # Start with empathy
-        response_parts.append("Thank you for sharing what you have with me. I can only imagine how difficult this time is for you.")
+        for i, trial in enumerate(trials[:3], 1):
+            nct_id = trial['nct_id']
+            title = trial['title'][:60] + "..." if len(trial['title']) > 60 else trial['title']
+            
+            response_parts.append(f"\n**{i}. {title}**")
+            response_parts.append(f"   NCT ID: {nct_id}")
+            response_parts.append(f"   Phase: {trial['phase']}")
+            response_parts.append(f"   Location: {trial['location']}")
+            
+            if nct_id in verified_statuses:
+                verification = verified_statuses[nct_id]
+                if verification['verification_successful']:
+                    response_parts.append(f"   **Current Status: {verification['current_status']}**")
+                    response_parts.append(f"   Verified: {verification['verified_at']}")
+                else:
+                    response_parts.append(f"   **Current Status: Status Unclear**")
+            
+            response_parts.append(f"   **Direct Link:** https://clinicaltrials.gov/study/{nct_id}")
+            response_parts.append(f"   **Next Steps:**")
+            response_parts.append(f"   • Visit the link above to verify current status")
+            response_parts.append(f"   • Check eligibility requirements carefully")
+            response_parts.append(f"   • Look for contact information on the 'Contacts' tab")
+            response_parts.append(f"   • Call during business hours to ask about enrollment")
         
-        # Acknowledge what we know
+        response_parts.append(f"\n**IMPORTANT REMINDERS:**")
+        response_parts.append(f"• Always verify current trial status directly on ClinicalTrials.gov")
+        response_parts.append(f"• Discuss any interesting trials with your healthcare team")
+        response_parts.append(f"• Ask about eligibility, time commitments, and potential risks")
+        response_parts.append(f"• Don't hesitate to contact multiple trials - you have options")
+        
+        response_parts.append(f"\nYou're taking an important step by researching clinical trials. These represent access to cutting-edge treatments that could make a real difference.")
+        
+        return '\n'.join(response_parts)
+
+    def generate_information_request_response(self, patient_profile: Dict, missing_info: List) -> str:
+        """Request missing information with empathy"""
         known_info = []
         if patient_profile.get("age"):
             known_info.append(f"you're {patient_profile['age']} years old")
-        if patient_profile.get("gender"):
-            known_info.append(f"you're {patient_profile['gender']}")
         if patient_profile.get("cancer_type"):
             known_info.append(f"you're dealing with {patient_profile['cancer_type'].replace('_', ' ')}")
         if patient_profile.get("location"):
             known_info.append(f"you're in {patient_profile['location']}")
         
+        response_parts = []
+        response_parts.append(f"Hello friend,")
+        
         if known_info:
             response_parts.append(f"\nI understand that {', '.join(known_info)}.")
         
-        # Gently request missing information
-        response_parts.append(f"\nTo find the most relevant trials that could help you, I'd love to know a bit more:")
+        response_parts.append(f"\nTo find the most relevant trials for you, I'd like to know:")
         
         questions = []
         if "cancer_type" in missing_info:
-            questions.append("What type of cancer are you facing? (This helps me find the most targeted treatments)")
+            questions.append("• What type of cancer are you dealing with?")
         if "age" in missing_info:
-            questions.append("What's your age? (Different trials have different age requirements)")
-        if "gender" in missing_info:
-            questions.append("Are you male or female? (Some treatments are gender-specific)")
+            questions.append("• What's your age?")
         if "location" in missing_info:
-            questions.append("What city or state are you in? (So I can find trials close to you)")
+            questions.append("• What city or state are you in?")
         
-        for q in questions:
-            response_parts.append(f"• {q}")
+        response_parts.extend(questions)
+        response_parts.append(f"\nThis helps me find trials that are geographically accessible and appropriate for your specific situation.")
         
-        response_parts.append(f"\nTake your time - there's no pressure. I'm here to help when you're ready to share more. 💙")
-        
-        return "\n".join(response_parts)
-
-    def generate_conflict_resolution_response(self, conflicts: List, patient_profile: Dict) -> str:
-        """Generate response to resolve conflicts"""
-        response_parts = []
-        response_parts.append("I noticed some conflicting information:")
-        
-        for conflict in conflicts:
-            response_parts.append(f"• {conflict}")
-        
-        response_parts.append("\nCould you clarify which information is correct?")
-        
-        return "\n".join(response_parts)
+        return '\n'.join(response_parts)
 
     def save_conversation_state(self, state: ConversationState) -> ConversationState:
         """Save conversation state for future interactions"""
@@ -646,17 +673,15 @@ Please respond with deep empathy, acknowledging their courage, validating their 
         
         session_id = state["session_id"]
         
-        # Add current interaction to history
         conversation_entry = {
             "user": state["user_input"],
             "bot": state["final_response"],
-            "timestamp": "now"  # In production, use real timestamp
+            "timestamp": datetime.now().strftime('%Y-%m-%d %H:%M')
         }
         
         conversation_history = state["conversation_history"].copy()
         conversation_history.append(conversation_entry)
         
-        # Save state
         self.active_sessions[session_id] = {
             "interaction_count": state["interaction_count"],
             "conversation_history": conversation_history,
@@ -671,69 +696,55 @@ Please respond with deep empathy, acknowledging their courage, validating their 
         })
         
         print(f"   Saved session {session_id} (interaction #{state['interaction_count']})")
-        
-        # Display the response
-        self.display_memory_response(state)
+        self.display_useful_response(state)
         
         return state
 
-    def display_memory_response(self, state: ConversationState):
+    def display_useful_response(self, state: ConversationState):
         """Display response with conversation context"""
         print(f"\n{'='*80}")
-        print(f"MEMORY-ENABLED CLINICAL TRIAL ASSISTANT")
+        print(f"CLINICAL TRIAL NAVIGATOR WITH MEMORY")
         print(f"{'='*80}")
         
-        # Show conversation context
         print(f"\nCONVERSATION CONTEXT:")
         print(f"   Session: {state['session_id']}")
         print(f"   Interaction: #{state['interaction_count']}")
         
-        # Show accumulated patient profile
         patient_profile = state["patient_profile"]
-        print(f"\nACCUMULATED PATIENT PROFILE:")
+        print(f"\nPATIENT PROFILE:")
         for key, value in patient_profile.items():
             if value:
                 display_key = key.replace('_', ' ').title()
-                if isinstance(value, list):
-                    print(f"   {display_key}: {', '.join(value) if value else 'None'}")
-                else:
-                    print(f"   {display_key}: {value}")
+                print(f"   {display_key}: {value}")
         
-        # Show completeness status
         completeness = state["information_completeness"]
         print(f"\nINFORMATION STATUS:")
         for key, status in completeness.items():
             status_icon = "✅" if status else "❌"
             print(f"   {status_icon} {key.replace('_', ' ').title()}")
         
-        # Show statistics if available
-        if state.get("database_stats") and "cancer_specific" in state["database_stats"]:
-            cs = state["database_stats"]["cancer_specific"]
-            print(f"\nTARGETED STATISTICS:")
-            print(f"   Total trials: {cs['total']}")
-            print(f"   Currently recruiting: {cs['recruiting']}")
+        if state.get("verified_statuses"):
+            print(f"\nTRIAL VERIFICATION RESULTS:")
+            for nct_id, verification in state["verified_statuses"].items():
+                if verification['verification_successful']:
+                    print(f"   {nct_id}: {verification['current_status']}")
+                else:
+                    print(f"   {nct_id}: Status Unclear")
         
-        # Show matching trials
-        if state.get("matching_trials"):
-            print(f"\nMATCHING TRIALS:")
-            for i, trial in enumerate(state["matching_trials"][:3], 1):
-                print(f"   {i}. {trial['nct_id']} - {trial['cancer_type'].replace('_', ' ').title()}")
-                print(f"      Phase: {trial['phase']} | Location: {trial['location']}")
-                print(f"      Relevance: {trial['relevance']}")
-        
-        # Show main response
-        print(f"\nAI RESPONSE:")
+        print(f"\nRESPONSE:")
         print(f"{state['final_response']}")
         
-        # Show what's needed next
         if state["missing_critical_info"]:
             print(f"\nSTILL NEEDED:")
             for info in state["missing_critical_info"]:
                 print(f"   • {info.replace('_', ' ').title()}")
 
     def run_memory_conversation(self, user_input: str, session_id: str = "default"):
-        """Run conversation with memory"""
-        print(f"Processing with conversation memory...")
+        """Run conversation with memory and performance tracking"""
+        print(f"Processing with memory and real guidance...")
+        
+        # Start timing
+        start_time = time.time()
         
         initial_state = ConversationState(
             session_id=session_id,
@@ -743,36 +754,49 @@ Please respond with deep empathy, acknowledging their courage, validating their 
             patient_profile={},
             information_completeness={},
             missing_critical_info=[],
-            current_intent="", current_entities={},
-            database_stats={}, matching_trials=[], recommendations=[],
-            needs_profile_update=False, profile_conflicts=[],
-            response_type="", final_response="", current_node=""
+            current_intent="", 
+            current_entities={},
+            matching_trials=[],
+            verified_statuses={},
+            response_type="", 
+            final_response="", 
+            current_node=""
         )
         
         try:
             final_state = self.workflow.invoke(initial_state)
+            
+            # Track metrics
+            response_time = time.time() - start_time
+            results_count = len(final_state.get("matching_trials", []))
+            profile_complete = len(final_state.get("missing_critical_info", [])) == 0
+            
+            self.metrics.track_search(user_input, results_count, response_time)
+            self.metrics.track_conversation(session_id, final_state["interaction_count"], profile_complete)
+            
             return {"success": True, "state": final_state}
         except Exception as e:
             print(f"Error: {e}")
             return {"success": False, "error": str(e)}
 
 def main():
-    """Main function with conversation memory"""
+    """Main function with memory-enabled conversations"""
     print("MEMORY-ENABLED CLINICAL TRIAL MATCHER")
     print("=" * 70)
     print("Features:")
-    print("   Maintains conversation context across interactions")
-    print("   Builds patient profile incrementally")
-    print("   Handles conflicting information")
-    print("   Provides targeted recommendations")
+    print("   • Maintains conversation context across interactions")
+    print("   • Builds patient profile incrementally")
+    print("   • Verifies trial status in real-time")
+    print("   • Provides actionable guidance with performance tracking")
     print("=" * 70)
     
     try:
         matcher = MemoryEnabledMatcher()
-        session_id = "user_session_1"  # In production, generate unique IDs
+        session_id = "user_session_1"
         
         print(f"\nStarting conversation session: {session_id}")
-        print("The system will remember information across interactions.")
+        print("The system remembers information and provides real guidance.")
+        print("Type 'metrics' to see performance data, 'reset' to start over, or 'quit' to exit")
         
         while True:
             try:
@@ -785,8 +809,11 @@ def main():
                 if not user_input:
                     continue
                 
+                if user_input.lower() == 'metrics':
+                    print(matcher.metrics.get_summary())
+                    continue
+                
                 if user_input.lower() == 'reset':
-                    # Clear session memory
                     if session_id in matcher.active_sessions:
                         del matcher.active_sessions[session_id]
                     print("Session reset. Starting fresh conversation.")
@@ -798,7 +825,7 @@ def main():
                     print(f"Error: {result.get('error')}")
                 
                 print(f"\n{'='*70}")
-                print(f"Continue conversation, type 'reset' to start over, or 'quit' to exit")
+                print(f"Continue conversation, 'metrics' for performance data, 'reset' to start over, or 'quit' to exit")
                 
             except KeyboardInterrupt:
                 print(f"\nConversation paused. Session saved.")
